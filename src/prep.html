@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<!-- Outil local (ne pas mettre en ligne) : détoure les vêtements sur fond gris, recadre, aligne devant/dos et enregistre en webp transparent dans img/ -->
+<html><head><meta charset="utf-8"><title>prep</title>
+<style>body{font:13px sans-serif;background:#222;color:#ddd;margin:20px}#out{display:flex;flex-wrap:wrap;gap:12px}figure{margin:0;background:repeating-conic-gradient(#555 0 25%,#777 0 50%) 0 0/20px 20px}figure img{display:block;height:300px}figcaption{background:#111;padding:4px}</style>
+</head><body><p id="st">…</p><div id="out"></div>
+<script>
+const STEP = +(new URLSearchParams(location.search).get('s') || 2.5), SRC = 'originals/', T =+(new URLSearchParams(location.search).get('t') || 13), H = 1024, SAVE = !location.search.includes('nosave');
+const st = document.getElementById('st'), out = document.getElementById('out');
+const load = u => new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = u; });
+function smooth(a, r) { const n = a.length / 3, o = new Float32Array(a.length); for (let i = 0; i < n; i++) { let s = [0, 0, 0], c = 0; for (let k = Math.max(0, i - r); k <= Math.min(n - 1, i + r); k++) { s[0] += a[k*3]; s[1] += a[k*3+1]; s[2] += a[k*3+2]; c++; } o[i*3] = s[0]/c; o[i*3+1] = s[1]/c; o[i*3+2] = s[2]/c; } return o; }
+function cut(img) {
+  const w = img.width, h = img.height, c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); g.drawImage(img, 0, 0); const id = g.getImageData(0, 0, w, h), p = id.data;
+  // remplissage depuis les bords : la couleur de référence du fond « suit » son dégradé (vignettage, ombre douce)
+  const dist = (j, r, o) => { const dr = p[j]-r[o], dg = p[j+1]-r[o+1], db = p[j+2]-r[o+2]; return Math.hypot(dr, dg, db) + 3.2*Math.abs(dr - db); };
+  const ref = new Float32Array(w*h*3), isBg = new Uint8Array(w*h), q = new Int32Array(w*h); let qh = 0, qt = 0;
+  const seed = i => { if (isBg[i]) return; isBg[i] = 1; ref[i*3] = p[i*4]; ref[i*3+1] = p[i*4+1]; ref[i*3+2] = p[i*4+2]; q[qt++] = i; };
+  for (let x = 0; x < w; x++) { seed(x); seed((h-1)*w+x); } for (let y = 0; y < h; y++) { seed(y*w); seed(y*w+w-1); }
+  // luminance lissée : un saut de luminance (contour du vêtement) bloque la propagation, même si les couleurs se ressemblent
+  const lum = new Float32Array(w*h);
+  for (let y = 1; y < h-1; y++) for (let x = 1; x < w-1; x++) { let s = 0; for (let k = -1; k <= 1; k++) for (let m = -1; m <= 1; m++) { const j = ((y+k)*w + x+m)*4; s += p[j]*.3 + p[j+1]*.59 + p[j+2]*.11; } lum[y*w+x] = s/9; }
+  for (let x = 0; x < w; x++) { lum[x] = lum[w+x]; lum[(h-1)*w+x] = lum[(h-2)*w+x]; } for (let y = 0; y < h; y++) { lum[y*w] = lum[y*w+1]; lum[y*w+w-1] = lum[y*w+w-2]; }
+  const grow = (i, n) => { if (isBg[n] || dist(n*4, ref, i*3) >= T || Math.abs(lum[n] - lum[i]) > STEP) return; isBg[n] = 1;
+    for (let k = 0; k < 3; k++) ref[n*3+k] = ref[i*3+k]*.97 + p[n*4+k]*.03; q[qt++] = n; };
+  while (qh < qt) { const i = q[qh++], x = i % w; if (x > 0) grow(i, i-1); if (x < w-1) grow(i, i+1); if (i >= w) grow(i, i-w); if (i < w*(h-1)) grow(i, i+w); }
+  // ne garder que la plus grande zone (le vêtement) : supprime les petits points parasites
+  const lab = new Int32Array(w*h); let best = 0, bestN = 0, cur = 0;
+  for (let s = 0; s < w*h; s++) { if (isBg[s] || lab[s]) continue; cur++; let n = 0; qh = qt = 0; q[qt++] = s; lab[s] = cur;
+    while (qh < qt) { const i = q[qh++], x = i % w; n++; for (const m of [x > 0 ? i-1 : -1, x < w-1 ? i+1 : -1, i-w, i+w]) if (m >= 0 && m < w*h && !isBg[m] && !lab[m]) { lab[m] = cur; q[qt++] = m; } }
+    if (n > bestN) { bestN = n; best = cur; } }
+  for (let i = 0; i < w*h; i++) if (!isBg[i] && lab[i] !== best) { isBg[i] = 1; ref[i*3] = p[i*4]; ref[i*3+1] = p[i*4+1]; ref[i*3+2] = p[i*4+2]; }
+  // alpha doux sur le bord + suppression du liseré gris (couleur du fond = moyenne des voisins de fond)
+  let x0 = w, y0 = h, x1 = 0, y1 = 0; const bgc = [0, 0, 0];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y*w+x, j = i*4; let a = 1;
+    if (isBg[i]) a = 0; else { let n = 0; bgc[0] = bgc[1] = bgc[2] = 0;
+      for (let k = -2; k <= 2; k++) for (let m = -2; m <= 2; m++) { const yy = y+k, xx = x+m; if (yy >= 0 && yy < h && xx >= 0 && xx < w) { const b = yy*w+xx; if (isBg[b]) { bgc[0] += ref[b*3]; bgc[1] += ref[b*3+1]; bgc[2] += ref[b*3+2]; n++; } } }
+      if (n) { bgc[0] /= n; bgc[1] /= n; bgc[2] /= n; a = Math.min(1, Math.max(0, (dist(j, bgc, 0) - T*0.45) / (T*1.6)));
+        if (a > 0 && a < 1) for (let k = 0; k < 3; k++) p[j+k] = Math.max(0, Math.min(255, (p[j+k] - (1-a)*bgc[k]) / a)); } }
+    p[j+3] = Math.round(a*255);
+    if (a > .5) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+  g.putImageData(id, 0, 0);
+  const pad = 4; return { c, x: Math.max(0, x0-pad), y: Math.max(0, y0-pad), w: Math.min(w, x1+pad) - Math.max(0, x0-pad), h: Math.min(h, y1+pad) - Math.max(0, y0-pad) };
+}
+async function save(canvas, name, q) {
+  const b = await new Promise(r => canvas.toBlob(r, 'image/webp', q));
+  const f = document.createElement('figure'); f.innerHTML = `<img src="${URL.createObjectURL(b)}"><figcaption>${name} ${canvas.width}×${canvas.height} ${(b.size/1024|0)} Ko</figcaption>`; out.append(f);
+  if (SAVE) { const r = await fetch('/save?name=' + name, { method: 'POST', body: b }); if (!r.ok) throw new Error('save ' + name); }
+}
+(async () => {
+  for (const v of ['v1', 'v2', 'v3', 'v4']) {
+    st.textContent = 'détourage ' + v;
+    const A = cut(await load(SRC + v + '-devant.jpg')), B = cut(await load(SRC + v + '-dos.jpg'));
+    const W = Math.round(H * A.w / A.h);
+    for (const [s, n] of [[A, 'devant'], [B, 'dos']]) {
+      const o = document.createElement('canvas'); o.width = W; o.height = H; const og = o.getContext('2d');
+      og.imageSmoothingQuality = 'high'; og.drawImage(s.c, s.x, s.y, s.w, s.h, 0, 0, W, H);
+      await save(o, v + '-' + n + '.webp', .9);
+    }
+  }
+  st.textContent = 'décor';
+  const D = await load(SRC + 'decor.jpg');
+  const o = document.createElement('canvas'); o.width = 2400; o.height = Math.round(2400 * D.height / D.width);
+  o.getContext('2d').drawImage(D, 0, 0, o.width, o.height); await save(o, 'decor.webp', .82);
+  const cw = Math.round(D.height * 0.62), m = document.createElement('canvas'); m.width = 860; m.height = Math.round(860 * D.height / cw);
+  m.getContext('2d').drawImage(D, (D.width - cw) / 2, 0, cw, D.height, 0, 0, m.width, m.height); await save(m, 'decor-m.webp', .8);
+  st.textContent = 'terminé';
+})().catch(e => { st.textContent = 'ERREUR ' + e.message; console.error(e); });
+</script></body></html>
