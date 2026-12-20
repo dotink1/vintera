@@ -1,5 +1,5 @@
-<!DOCTYPE html>
-<!-- VINTERA v1 : boutique sur un seul écran, vêtements en tissu 3D simulé (WebGL), panneaux qui glissent, panier WhatsApp, contact FormSubmit -->
+﻿<!DOCTYPE html>
+<!-- VINTERA v1 : boutique sur un seul écran, vêtements en rotation réelle (72 images par vidéo, dossiers f1-f4 et m1-m4), panneaux qui glissent, panier WhatsApp, contact FormSubmit -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -35,6 +35,7 @@ img{display:block;max-width:100%}
 #gl.drag{cursor:grabbing}
 .fallback{position:fixed;z-index:2;left:50%;top:22%;height:58%;transform:translateX(-50%);display:none;filter:drop-shadow(0 30px 30px rgba(40,28,16,.25))}
 .no3d .fallback{display:block}
+.flyer{position:fixed;z-index:60;object-fit:contain;pointer-events:none;filter:drop-shadow(0 18px 22px rgba(40,28,16,.3))}
 html.dragging,html.dragging *{user-select:none;-webkit-user-select:none;cursor:grabbing!important}
 
 /* ---------- en-tête ---------- */
@@ -580,413 +581,161 @@ document.addEventListener('submit', async e => {
 });
 
 /* =====================================================================
-   5. SCÈNE 3D : TISSU SIMULÉ (devant + dos, volume, cintre, vent, envol)
+   5. ROTATION RÉELLE : 72 images tirées d'une vidéo par vêtement (glisser pour tourner)
    ===================================================================== */
 const stage = { active:false, show(){}, fly(cb){ cb && cb(); } };
-let THREE = null;
-try { THREE = await import('three'); } catch (e) { THREE = null; }
+{
+  const N = 72, canvas = $('#gl'), ctx = canvas.getContext('2d');
+  // part du tour où le dos est face caméra, et hauteur du vêtement dans l'image (pour l'envol vers le panier)
+  const META = { v1:{ back:.434, h:.44 }, v2:{ back:.46, h:.40 }, v3:{ back:.45, h:.47 }, v4:{ back:.45, h:.45 } };
+  const TOP = .279, ZONE = [.20, .77];                  // haut du vêtement / zone cintre→bas dans l'image
+  const load = src => new Promise((ok, ko) => { const i = new Image(); i.decoding = 'async'; i.onload = () => ok(i); i.onerror = ko; i.src = src; });
+  const decor = { d:null, m:null };
+  load('img/decor.webp').then(i => decor.d = i); load('img/decor-m.webp').then(i => decor.m = i);
 
-function webglOK() { try { const c = document.createElement('canvas'); return !!(c.getContext('webgl2') || c.getContext('webgl')); } catch (e) { return false; } }
+  /* ----- chargement progressif : 1re image, puis 1 sur 8, 1 sur 4, 1 sur 2, toutes ----- */
+  const seqs = {};
+  const ORDER = (() => { const o = [], seen = new Set(); for (const st of [N, 8, 4, 2, 1]) for (let k = 0; k < N; k += st) if (!seen.has(k)) { seen.add(k); o.push(k); } return o; })();
+  let queue = Promise.resolve();
+  function seq(id) {
+    const key = (MOBILE.matches ? 'm-' : '') + id;
+    if (seqs[key]) return seqs[key];
+    const s = seqs[key] = { id, imgs:new Array(N), n:0 };
+    s.first = new Promise(ok => { s.ok = ok; });
+    s.all = new Promise(done => {
+      let i = 0, busy = 0;
+      const next = () => {
+        if (i >= ORDER.length && !busy) return done();
+        while (busy < 6 && i < ORDER.length) { const k = ORDER[i++]; busy++;
+          // dossiers f1..f4 (ordinateur) et m1..m4 (mobile), 72 images chacun
+          load(`${key.startsWith('m-') ? 'm' : 'f'}${id.slice(1)}/${String(k + 1).padStart(3, '0')}.webp`).then(im => { s.imgs[k] = im; s.n++; if (k === 0) s.ok(); }, () => {}).finally(() => { busy--; next(); }); }
+      };
+      next();
+    });
+    return s;
+  }
+  // image chargée la plus proche de l'angle demandé (la rotation marche avant la fin du chargement)
+  function frameOf(s, k) { if (!s) return null; for (let d = 0; d < N / 2; d++) { const a = s.imgs[(k + d) % N] || s.imgs[(k - d + N) % N]; if (a) return a; } return null; }
 
-// ouvert en double-cliquant sur le fichier (file://) : le navigateur interdit les textures 3D -> image simple
-if (!THREE || !webglOK() || location.protocol === 'file:') {
-  document.body.classList.add('no3d');
-  stage.active = true;
-  $('#toBack').addEventListener('click', () => { $('#fallback').src = 'img/' + PRODUCTS[cur].id + '-dos.webp'; $('#toBack').classList.add('on'); $('#toFront').classList.remove('on'); });
-  $('#toFront').addEventListener('click', () => { $('#fallback').src = 'img/' + PRODUCTS[cur].id + '-devant.webp'; $('#toFront').classList.add('on'); $('#toBack').classList.remove('on'); });
-} else {
-  const canvas = $('#gl');
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, alpha:true, powerPreference:'high-performance' });
-  renderer.setClearColor(0x000000, 0);
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(30, 1, .1, 50);
-  scene.add(new THREE.HemisphereLight(0xfff3e3, 0x6d5a45, 1.35));
-  const key = new THREE.DirectionalLight(0xffe7c7, 2.1); key.position.set(-1.3, 2.6, 2.4); scene.add(key);
-  const fill = new THREE.DirectionalLight(0xe4ebff, .55); fill.position.set(1.8, .4, 1.4); scene.add(fill);
-  const rim = new THREE.DirectionalLight(0xffd8a6, 1.0); rim.position.set(.4, 1.6, -2.2); scene.add(rim);
-  const ANISO = renderer.capabilities.getMaxAnisotropy();
-  const LOW = MOBILE.matches || (navigator.hardwareConcurrency || 8) <= 4;
-  const NMAX = LOW ? 38 : 54, ITER = LOW ? 3 : 4, SUB = 2, DT = 1 / 120, HOOK = .16;
-
-  /* ----- images ----- */
-  const imgCache = {};
-  const loadImg = src => imgCache[src] || (imgCache[src] = new Promise((ok, ko) => { const i = new Image(); i.decoding = 'async'; i.onload = () => ok(i); i.onerror = ko; i.src = src; }));
-  const texCache = {};
-  const cvs = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
-  // couleur : texture opaque où le tissu est prolongé au-delà du bord (pas de liseré clair), faite par composition canvas (rapide)
-  const bleedCache = {};
-  function bleed(img, key) {
-    if (bleedCache[key]) return bleedCache[key];
-    const w = img.width, h = img.height, c = cvs(w, h), g = c.getContext('2d');
-    g.drawImage(img, 0, 0);
-    g.globalCompositeOperation = 'destination-in';                       // érosion : on garde l'intérieur franc du tissu
-    for (const s of [3, 6]) for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) g.drawImage(img, dx * s, dy * s);
-    g.drawImage(c, 0, 0); g.drawImage(c, 0, 0);                         // alpha « durci » : les pixels de bord à moitié transparents disparaissent
-    g.globalCompositeOperation = 'destination-over';                     // dilatation : la couleur déborde vers l'extérieur
-    for (const s of [1, 2, 4, 8, 16, 32]) for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) g.drawImage(c, dx * s, dy * s);
-    g.fillStyle = '#6b5a4a'; g.fillRect(0, 0, w, h);
-    return bleedCache[key] = c;
-  }
-  function tex(img, key) {
-    if (texCache[key]) return texCache[key];
-    const tx = new THREE.CanvasTexture(bleed(img, key)); tx.colorSpace = THREE.SRGBColorSpace; tx.anisotropy = ANISO;
-    return texCache[key] = tx;
-  }
-  // silhouette (carte alpha en niveaux de gris) ; le dos reprend celle du devant en miroir pour que les deux faces se rejoignent
-  function alphaTex(img, key, mirror, w = img.width, h = img.height) {
-    if (texCache[key]) return texCache[key];
-    const c = cvs(w, h), g = c.getContext('2d');
-    if (mirror) { g.translate(w, 0); g.scale(-1, 1); }
-    g.drawImage(img, 0, 0, w, h);
-    // silhouette élargie de quelques pixels : la couture entre devant et dos reste fermée vue de profil
-    for (const s of [2, 4]) for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) g.drawImage(img, dx * s, dy * s, w, h);
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.globalCompositeOperation = 'source-in'; g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
-    g.globalCompositeOperation = 'destination-over'; g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
-    const tx = new THREE.CanvasTexture(c); tx.anisotropy = ANISO; return texCache[key] = tx;
-  }
-  // carte de relief calculée depuis l'image (plis, coutures, grain)
-  function normalTex(img, key, bkey) {
-    if (texCache[key]) return texCache[key];
-    const w = img.width >> 1, h = img.height >> 1, c = document.createElement('canvas'); c.width = w; c.height = h;
-    const g = c.getContext('2d', { willReadFrequently:true }); g.drawImage(bleed(img, bkey), 0, 0, w, h);
-    const d = g.getImageData(0, 0, w, h), p = d.data, L = new Float32Array(w * h);
-    for (let i = 0; i < w * h; i++) L[i] = (p[i*4] * .3 + p[i*4+1] * .59 + p[i*4+2] * .11) / 255;
-    const S = 2.6;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const xm = Math.max(0, x - 1), xp = Math.min(w - 1, x + 1), ym = Math.max(0, y - 1), yp = Math.min(h - 1, y + 1);
-      const dx = (L[y*w+xp] - L[y*w+xm]) * S, dy = (L[yp*w+x] - L[ym*w+x]) * S, n = 1 / Math.hypot(dx, dy, 1), j = (y*w+x) * 4;
-      p[j] = (-dx * n * .5 + .5) * 255; p[j+1] = (dy * n * .5 + .5) * 255; p[j+2] = (n * .5 + .5) * 255; p[j+3] = 255;
-    }
-    g.putImageData(d, 0, 0);
-    const tx = new THREE.CanvasTexture(c); tx.anisotropy = ANISO; return texCache[key] = tx;
-  }
-  // ombre douce du vêtement sur le fond de la niche
-  function shadowTex(img, key) {
-    if (texCache[key]) return texCache[key];
-    const W = 160, H = Math.round(160 * img.height / img.width), pad = 40;
-    const a = document.createElement('canvas'); a.width = W / 8 | 0; a.height = H / 8 | 0;
-    const ga = a.getContext('2d'); ga.drawImage(img, 0, 0, a.width, a.height); ga.globalCompositeOperation = 'source-in'; ga.fillStyle = '#fff'; ga.fillRect(0, 0, a.width, a.height);
-    const c = document.createElement('canvas'); c.width = W + pad * 2; c.height = H + pad * 2;
-    const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.globalAlpha = .9; g.drawImage(a, pad, pad, W, H);
-    const tx = new THREE.CanvasTexture(c); tx.userData = { padX: pad / c.width, padY: pad / c.height }; return texCache[key] = tx;
-  }
-
-  /* ----- distance (chanfrein) sur une grille fine ----- */
-  function chamfer(target, w, h) {
-    const D = new Float32Array(w * h), BIG = 1e6, A = 1, B = 1.4142;
-    for (let i = 0; i < w * h; i++) D[i] = target[i] ? 0 : BIG;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y*w+x; let v = D[i]; if (!v) continue;
-      if (x > 0) v = Math.min(v, D[i-1] + A); if (y > 0) { v = Math.min(v, D[i-w] + A); if (x > 0) v = Math.min(v, D[i-w-1] + B); if (x < w-1) v = Math.min(v, D[i-w+1] + B); } D[i] = v; }
-    for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) { const i = y*w+x; let v = D[i]; if (!v) continue;
-      if (x < w-1) v = Math.min(v, D[i+1] + A); if (y < h-1) { v = Math.min(v, D[i+w] + A); if (x < w-1) v = Math.min(v, D[i+w+1] + B); if (x > 0) v = Math.min(v, D[i+w-1] + B); } D[i] = v; }
-    return D;
-  }
-
-  /* ----- construction du vêtement : deux nappes (devant/dos) cousues sur le contour ----- */
-  const garmentData = {};
-  function buildData(p, img) {
-    if (garmentData[p.id]) return garmentData[p.id];
-    const H = p.h, W = H * img.width / img.height, cell = Math.max(W, H) / NMAX;
-    const C = Math.round(W / cell) + 1, R = Math.round(H / cell) + 1, F = 4;
-    const fw = (C - 1) * F + 1, fh = (R - 1) * F + 1;
-    const cv = document.createElement('canvas'); cv.width = fw; cv.height = fh;
-    const g = cv.getContext('2d', { willReadFrequently:true }); g.drawImage(img, 0, 0, fw, fh);
-    const a = g.getImageData(0, 0, fw, fh).data, inside = new Uint8Array(fw * fh), outside = new Uint8Array(fw * fh);
-    for (let i = 0; i < fw * fh; i++) { inside[i] = a[i*4+3] > 127 ? 1 : 0; outside[i] = 1 - inside[i]; }
-    const dIn = chamfer(outside, fw, fh), dOut = chamfer(inside, fw, fh);   // dIn : profondeur dans le vêtement ; dOut : distance au vêtement
-    const idxF = new Int32Array(R * C).fill(-1), idxB = new Int32Array(R * C).fill(-1);
-    const rest = [], depthOf = [];
-    const DM = 3.2 * F, TH = p.thick * Math.min(W, 1.0);
-    for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
-      const fi = (r * F) * fw + c * F;
-      if (dOut[fi] > 1.5 * F) continue;                                   // nœud trop loin du tissu
-      const x = (c / (C - 1) - .5) * W, y = -(r / (R - 1)) * H, din = dIn[fi];
-      if (din < .75) { idxF[r*C+c] = idxB[r*C+c] = rest.length / 3; rest.push(x, y, 0); depthOf.push(0); }
-      else { const z = TH * Math.sqrt(Math.min(1, din / DM)); idxF[r*C+c] = rest.length / 3; rest.push(x, y, z); depthOf.push(z); idxB[r*C+c] = rest.length / 3; rest.push(x, y, -z); depthOf.push(z); }
-    }
-    const n = rest.length / 3, Rst = new Float32Array(rest), K = new Float32Array(n), Wm = new Float32Array(n).fill(1);
-    for (let i = 0; i < n; i++) { const v = -Rst[i*3+1] / H; K[i] = .035 + .22 * Math.pow(1 - v, 3); }   // tenue : forte aux épaules, souple (mais pas flottante) en bas
-    // accroches : haut de chaque colonne (épaules) ou toute la ceinture (jean)
-    const span = p.pin === 'waist' ? [0, 1] : [.17, .83];
-    for (let c = 0; c < C; c++) { const u = c / (C - 1); if (u < span[0] || u > span[1]) continue;
-      for (let r = 0; r < R; r++) { const k = r*C+c; if (idxF[k] < 0) continue; const fi = (r * F) * fw + c * F; if (dIn[fi] < .75 && r < R - 1) { Wm[idxF[k]] = 0; continue; }
-        Wm[idxF[k]] = 0; Wm[idxB[k]] = 0; break; } }
-    // contraintes (dédoublonnées)
-    const seen = new Set(), c1 = [], c2 = [];
-    const link = (i, j) => { if (i < 0 || j < 0 || i === j) return; const key = i < j ? i * 1e6 + j : j * 1e6 + i; if (seen.has(key)) return; seen.add(key); c1.push(i); c2.push(j); };
-    const OFF = [[0,1],[1,0],[1,1],[1,-1],[0,2],[2,0]];
-    for (const idx of [idxF, idxB]) for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) { const i = idx[r*C+c]; if (i < 0) continue;
-      for (const [dr, dc] of OFF) { const rr = r + dr, cc = c + dc; if (rr < R && cc >= 0 && cc < C) link(i, idx[rr*C+cc]); } }
-    for (let k = 0; k < R * C; k++) if (idxF[k] >= 0 && idxF[k] !== idxB[k]) link(idxF[k], idxB[k]);   // épaisseur
-    const C1 = new Int32Array(c1), C2 = new Int32Array(c2), CL = new Float32Array(c1.length);
-    for (let k = 0; k < c1.length; k++) { const i = C1[k] * 3, j = C2[k] * 3; CL[k] = Math.hypot(Rst[i] - Rst[j], Rst[i+1] - Rst[j+1], Rst[i+2] - Rst[j+2]); }
-    // triangles + uv pour chaque nappe
-    function layer(idx, back) {
-      const vmap = new Map(), verts = [], uvs = [], tris = [];
-      const vid = k => { const pi = idx[k]; if (vmap.has(k)) return vmap.get(k); const r = (k / C) | 0, c = k % C; vmap.set(k, verts.length); verts.push(pi); uvs.push(back ? 1 - c / (C - 1) : c / (C - 1), 1 - r / (R - 1)); return vmap.get(k); };
-      for (let r = 0; r < R - 1; r++) for (let c = 0; c < C - 1; c++) {
-        const tl = r*C+c, tr = tl + 1, bl = tl + C, br = bl + 1, A = idx[tl] >= 0, B = idx[tr] >= 0, Cc = idx[bl] >= 0, D = idx[br] >= 0;
-        const add = (a, b, c) => back ? tris.push(vid(a), vid(c), vid(b)) : tris.push(vid(a), vid(b), vid(c));
-        if (A && B && Cc && D) { add(tl, bl, tr); add(tr, bl, br); }
-        else if (A && B && Cc) add(tl, bl, tr); else if (B && Cc && D) add(tr, bl, br); else if (A && Cc && D) add(tl, bl, br); else if (A && B && D) add(tl, br, tr);
-      }
-      return { verts:new Int32Array(verts), uvs:new Float32Array(uvs), tris };
-    }
-    const top = Math.max(...[...Rst].filter((_, i) => i % 3 === 1));
-    return garmentData[p.id] = { W, H, n, Rst, K, Wm, C1, C2, CL, F:layer(idxF, false), B:layer(idxB, true), top };
-  }
-
-  function makeGeo(L) {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(L.verts.length * 3), 3).setUsage(THREE.DynamicDrawUsage));
-    g.setAttribute('uv', new THREE.BufferAttribute(L.uvs, 2));
-    g.setIndex(L.tris); return g;
-  }
-  const brass = new THREE.MeshStandardMaterial({ color:0xb48a55, metalness:.55, roughness:.38 });
-  const cableMat = new THREE.MeshBasicMaterial({ color:0x3a2f25 });
-  function makeHanger(p, d) {
-    const grp = new THREE.Group(), r = .0075;
-    const tube = (pts, rad = r) => new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(v => new THREE.Vector3(...v))), 40, rad, 8, false), brass);
-    const top = d.top;
-    grp.add(tube([[0, top - .01, 0], [0, top + .07, 0], [0, top + .11, 0], [.02, top + .14, 0], [.042, top + .125, 0], [.04, top + .1, 0]]));
-    if (p.pin === 'waist') {
-      grp.add(tube([[-d.W * .34, top + .03, 0], [0, top + .03, 0], [d.W * .34, top + .03, 0]], r * .9));
-      for (const s of [-1, 1]) { const clip = new THREE.Mesh(new THREE.BoxGeometry(.05, .06, .03), brass); clip.position.set(s * d.W * .3, top + .005, 0); grp.add(clip); }
-    } else {
-      grp.add(tube([[-d.W * .36, top - .085, 0], [-d.W * .18, top - .03, 0], [0, top - .008, 0], [d.W * .18, top - .03, 0], [d.W * .36, top - .085, 0]], r * 1.15));
-    }
-    const cable = new THREE.Mesh(new THREE.CylinderGeometry(.0028, .0028, 1, 6), cableMat); cable.position.set(.034, top + .14, 0); grp.add(cable);
-    grp.userData.cable = cable; grp.userData.top = top + .14;
-    return grp;
-  }
-
-  class Garment {
-    constructor(p, imgF, imgB, d) {
-      this.p = p; this.d = d; const n = d.n;
-      this.P = new Float32Array(n * 3); this.O = new Float32Array(n * 3);
-      this.st = { x:0, y:0, z:0, s:1, yaw:0, vy:0, vx:0, dir:0, mode:'drop' };
-      const mat = (img, key, alphaMap) => new THREE.MeshStandardMaterial({ map:tex(img, key), alphaMap, normalMap:normalTex(img, key + 'n', key), normalScale:new THREE.Vector2(.55, .55), roughness:.86, metalness:0, side:THREE.DoubleSide, alphaTest:.42, alphaToCoverage:true });
-      this.gF = makeGeo(d.F); this.gB = makeGeo(d.B);
-      this.mF = new THREE.Mesh(this.gF, mat(imgF, p.id + 'f', alphaTex(imgF, p.id + 'fa', false)));
-      this.mB = new THREE.Mesh(this.gB, mat(imgB, p.id + 'b', alphaTex(imgF, p.id + 'ba', true, imgB.width, imgB.height)));
-      this.mF.frustumCulled = this.mB.frustumCulled = false;
-      this.hanger = makeHanger(p, d);
-      const st = shadowTex(imgF, p.id + 's');
-      this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map:st, color:0x4a3522, transparent:true, opacity:0, depthWrite:false }));
-      this.shadow.userData.pad = st.userData;
-      scene.add(this.shadow, this.mF, this.mB, this.hanger);
-    }
-    place(x, y) { // position initiale : toutes les particules sur leur forme de repos
-      const s = this.st; s.x = x; s.y = y; const R = this.d.Rst, P = this.P, O = this.O;
-      for (let i = 0; i < this.d.n; i++) { const c = Math.cos(s.yaw), sn = Math.sin(s.yaw);
-        P[i*3] = O[i*3] = s.x + s.s * (c * R[i*3] + sn * R[i*3+2]); P[i*3+1] = O[i*3+1] = s.y + s.s * R[i*3+1]; P[i*3+2] = O[i*3+2] = s.z + s.s * (-sn * R[i*3] + c * R[i*3+2]); }
-    }
-    step(time, pull, wind, poke) {
-      const d = this.d, P = this.P, O = this.O, R = d.Rst, K = d.K, Wm = d.Wm, n = d.n, s = this.st;
-      const c = Math.cos(s.yaw), sn = Math.sin(s.yaw), sc = s.s, g = -2.4 * DT * DT, damp = .97;
-      for (let i = 0; i < n; i++) {
-        const i3 = i * 3, rx = R[i3], ry = R[i3+1], rz = R[i3+2];
-        const tx = s.x + sc * (c * rx + sn * rz), ty = s.y + sc * ry, tz = s.z + sc * (-sn * rx + c * rz);
-        if (!Wm[i]) { P[i3] = O[i3] = tx; P[i3+1] = O[i3+1] = ty; P[i3+2] = O[i3+2] = tz; continue; }
-        const vx = (P[i3] - O[i3]) * damp, vy = (P[i3+1] - O[i3+1]) * damp, vz = (P[i3+2] - O[i3+2]) * damp;
-        O[i3] = P[i3]; O[i3+1] = P[i3+1]; O[i3+2] = P[i3+2];
-        const loose = Math.max(0, 1 - K[i] * 4), w = wind * loose * Math.sin(time * .9 + ry * 2.2 + rx * 1.3) * DT * DT;
-        let x = P[i3] + vx + w * .4, y = P[i3+1] + vy + g, z = P[i3+2] + vz + w;
-        const k = Math.min(1, K[i] * pull);
-        x += (tx - x) * k; y += (ty - y) * k; z += (tz - z) * k;
-        P[i3] = x; P[i3+1] = y; P[i3+2] = z;
-      }
-      if (poke) for (let i = 0; i < n; i++) { if (!Wm[i]) continue; const i3 = i * 3, dx = P[i3] - poke.x, dy = P[i3+1] - poke.y, r2 = dx*dx + dy*dy; if (r2 > poke.r2) continue;
-        const f = 1 - r2 / poke.r2; P[i3] += poke.dx * f * .14; P[i3+1] += poke.dy * f * .08; P[i3+2] -= poke.sp * f * .025; }
-      const C1 = d.C1, C2 = d.C2, CL = d.CL, m = C1.length;
-      for (let it = 0; it < ITER; it++) for (let k = 0; k < m; k++) {
-        const a = C1[k], b = C2[k], wa = Wm[a], wb = Wm[b], ws = wa + wb; if (!ws) continue;
-        const a3 = a * 3, b3 = b * 3, dx = P[b3] - P[a3], dy = P[b3+1] - P[a3+1], dz = P[b3+2] - P[a3+2];
-        const len = Math.sqrt(dx*dx + dy*dy + dz*dz) || 1e-6, diff = (len - CL[k] * sc) / (len * ws);
-        if (wa) { P[a3] += dx * diff * wa; P[a3+1] += dy * diff * wa; P[a3+2] += dz * diff * wa; }
-        if (wb) { P[b3] -= dx * diff * wb; P[b3+1] -= dy * diff * wb; P[b3+2] -= dz * diff * wb; }
-      }
-    }
-    sync() {
-      for (const [geo, L] of [[this.gF, this.d.F], [this.gB, this.d.B]]) {
-        const pos = geo.attributes.position.array, V = L.verts;
-        for (let k = 0; k < V.length; k++) { const j = V[k] * 3; pos[k*3] = this.P[j]; pos[k*3+1] = this.P[j+1]; pos[k*3+2] = this.P[j+2]; }
-        geo.attributes.position.needsUpdate = true; geo.computeVertexNormals();
-      }
-      const s = this.st; this.hanger.position.set(s.x, s.y, s.z); this.hanger.rotation.y = s.yaw; this.hanger.scale.setScalar(s.s);
-      const cb = this.hanger.userData.cable, ht = this.hanger.userData.top, len = s.mode === 'fly' ? .001 : Math.max(.001, (view.cableTop - (s.y + ht * s.s)) / s.s);
-      cb.scale.y = len; cb.position.y = ht + len / 2;
-      const pd = this.shadow.userData.pad, sw = this.d.W * s.s / (1 - 2 * pd.padX), sh = this.d.H * s.s / (1 - 2 * pd.padY);
-      this.shadow.scale.set(sw * (.35 + .65 * Math.abs(Math.cos(s.yaw))), sh, 1);
-      this.shadow.position.set(s.x + .07 * s.s, s.y - this.d.H * s.s / 2 - .04 * s.s, s.z - .42);
-      this.shadow.material.opacity += ((s.mode === 'idle' || s.mode === 'drop' ? .34 : 0) - this.shadow.material.opacity) * .08;
-    }
-    dispose() {
-      scene.remove(this.mF, this.mB, this.hanger, this.shadow);
-      this.gF.dispose(); this.gB.dispose(); this.mF.material.dispose(); this.mB.material.dispose(); this.shadow.material.dispose(); this.shadow.geometry.dispose();
-      this.hanger.traverse(o => o.geometry && o.geometry.dispose());
-    }
-  }
-
-  /* ----- cadrage : le cintre sous le spot de la niche, la pièce la plus longue tient dans l'écran ----- */
-  const view = { H:2.4, baseY:0, D:5, camY:0 };
-  const bgImg = $('#bgImg');
-  function layout() {
-    const w = innerWidth, h = innerHeight;
-    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, LOW ? 1.75 : 2)); renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    let top, bot, cTop;
-    if (MOBILE.matches) {
+  /* ----- cadrage : l'image couvre l'écran ; sur mobile, le vêtement tient entre le portant et la fiche ----- */
+  let W = 0, H = 0, dpr = 1, smx = 0, smy = 0, mx = 0, my = 0;
+  function resize() { dpr = Math.min(devicePixelRatio || 1, 1.75); W = innerWidth; H = innerHeight; canvas.width = W * dpr | 0; canvas.height = H * dpr | 0; }
+  function rect() {
+    const m = MOBILE.matches, iw = m ? 446 : 1280, ih = 720;
+    let sc = Math.max(W / iw, H / ih) * 1.02, y;
+    if (m) {
       const rail = $('#rail').getBoundingClientRect(), info = $('#info').getBoundingClientRect();
-      cTop = rail.height ? rail.bottom - 2 : 60; top = (rail.height ? rail.bottom : 70) + 14; bot = info.top - 62;
-    } else {
-      const iw = bgImg.naturalWidth || 2400, ih = bgImg.naturalHeight || 1350, sc = Math.max(w / iw, h / ih) * 1.04;
-      const oy = (h - ih * sc) / 2;
-      top = Math.max(96, oy + .232 * ih * sc); bot = Math.min(h - 128, oy + .8 * ih * sc); cTop = Math.max(80, oy + .212 * ih * sc);
-    }
-    const longest = Math.max(...PRODUCTS.map(p => p.h)) + HOOK, frac = Math.max(.25, (bot - top) / h);
-    view.H = longest / frac;
-    const widest = Math.max(...PRODUCTS.map(p => { const d = garmentData[p.id]; return d ? d.W : p.h * .95; }));
-    view.H = Math.max(view.H, widest / (camera.aspect * (MOBILE.matches ? .78 : .42)));
-    view.D = view.H / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-    const hookY = (.5 - top / h) * view.H; view.baseY = hookY - HOOK; view.cableTop = (.5 - cTop / h) * view.H;
-    camera.position.set(0, 0, view.D); camera.lookAt(0, 0, 0); camera.updateProjectionMatrix();
-    setSheetVar();
+      const t = (rail.height ? rail.bottom : 70) + 4, b = info.top - 6;
+      sc = Math.min(sc, (b - t) / ((ZONE[1] - ZONE[0]) * ih));
+      y = t - ZONE[0] * ih * sc;
+    } else y = (H - ih * sc) / 2;
+    const dw = iw * sc, dh = ih * sc, ox = -smx * 16, oy = -smy * 9;
+    // fw / fx : l'image vidéo entière (sur mobile on n'affiche que sa bande centrale)
+    return { x:(W - dw) / 2 + ox, y:y + oy, w:dw, h:dh, m, fw:1280 * sc, fx:(W - 1280 * sc) / 2 + ox };
   }
 
-  /* ----- état de la scène ----- */
-  let live = null, leaving = [], yaw = 0, yawV = 0, yawT = 0, dragging = false, lastPoke = null, idleT = 0;
-  const clock = new THREE.Clock();
-  const halfW = () => view.H * camera.aspect / 2;
-  // dir = 0 : le vêtement descend sur son cintre ; dir = ±1 : il arrive en glissant le long du portant
-  let spawnTok = 0;
-  async function spawn(i, dir = 0) {
-    const p = PRODUCTS[i], tok = ++spawnTok;
-    const [a, b] = await Promise.all([loadImg('img/' + p.id + '-devant.webp'), loadImg('img/' + p.id + '-dos.webp')]);
-    if (tok !== spawnTok || i !== cur) return;               // l'utilisateur a déjà changé
-    if (live) { live.st.mode = 'leave'; live.st.dir = -(dir || 1); live.st.vx = 0; leaving.push(live); live = null; }
-    const d = buildData(p, a); layout();
-    const g = new Garment(p, a, b, d);
-    yaw = yawT = 0; yawV = 0; setSide(0);
-    g.st.yaw = 0; g.st.s = 1;
-    if (dir) { g.st.mode = 'slide'; g.place(dir * (halfW() + d.W * .7), view.baseY); }
-    else { g.st.mode = 'drop'; g.place(0, view.baseY + view.H * .16); }
-    live = g; stage.active = true;
-  }
-  stage.show = (i, dir) => {
-    if (live) { live.st.mode = 'leave'; live.st.dir = -dir; live.st.vx = 0; leaving.push(live); live = null; }
-    spawn(i, dir);
+  /* ----- état ----- */
+  let s = null, prev = null, mix = 1, show = 1, showT = 1;
+  let a = 0, aT = 0, v = 0, dragging = false, goto = null, idleT = 0;
+  let px0 = 0, a0 = 0, lastX = 0, lastT = 0, vS = 0;
+  const fbF = $('#toFront'), fbB = $('#toBack');
+  const sideOf = () => { const f = ((a % 1) + 1) % 1, b = META[s.id].back; return Math.abs(f - b) < .25 ? 1 : 0; };
+  let lastSide = -1;
+
+  stage.ready = () => stage.show(cur, 0);
+  stage.show = async (i) => {
+    const next = seq(PRODUCTS[i].id); stage.active = true;
+    await next.first; if (PRODUCTS[cur].id !== next.id) return;
+    prev = s && s !== next ? { s, k:Math.round(((a % 1) + 1) % 1 * N) % N } : null;
+    s = next; a = aT = 0; v = 0; goto = null; mix = prev ? 0 : 1; idleT = 0;
+    // précharge le reste : d'abord ce vêtement, puis les autres un par un
+    queue = queue.then(() => next.all).then(() => PRODUCTS.reduce((p, q) => p.then(() => seq(q.id).all), Promise.resolve()));
   };
   stage.fly = cb => {
-    if (!live || !['idle', 'drop', 'slide'].includes(live.st.mode)) { cb && cb(); return; }
-    const r = $('#cartBtn').getBoundingClientRect(), ndc = new THREE.Vector3((r.left + r.width / 2) / innerWidth * 2 - 1, -((r.top + r.height / 2) / innerHeight * 2 - 1), .5);
-    ndc.unproject(camera); const dir = ndc.sub(camera.position).normalize(), tz = .35, k = (tz - camera.position.z) / dir.z;
-    const end = camera.position.clone().add(dir.multiplyScalar(k));
-    const s = live.st; s.mode = 'fly'; s.fly = { t:0, x0:s.x, y0:s.y, z0:s.z, x1:end.x, y1:end.y - .05, z1:tz, yaw0:yaw, cb };
+    if (!s) { cb && cb(); return; }
+    const p = PRODUCTS[cur], r = rect(), thumb = $$('.ri img')[cur];
+    const ar = thumb && thumb.naturalWidth ? thumb.naturalWidth / thumb.naturalHeight : .8;
+    const gh = META[p.id].h * r.h, gw = gh * ar;
+    const el = document.createElement('img'); el.src = 'img/' + p.id + '-devant.webp'; el.className = 'flyer';
+    const x0 = r.x + r.w / 2 - gw / 2, y0 = r.y + TOP * r.h;
+    Object.assign(el.style, { left:x0 + 'px', top:y0 + 'px', width:gw + 'px', height:gh + 'px' });
+    document.body.appendChild(el);
+    const c = $('#cartBtn').getBoundingClientRect(), dx = c.left + c.width / 2 - (x0 + gw / 2), dy = c.top + c.height / 2 - (y0 + gh / 2);
+    showT = 0; show = 0;                                       // la niche se vide : le vêtement part vers le panier
+    el.animate([
+      { transform:'translate(0,0) scale(1) rotate(0deg)', opacity:1 },
+      { transform:`translate(${dx * .45}px,${dy * .45 - 120}px) scale(.55) rotate(-8deg)`, opacity:1, offset:.45 },
+      { transform:`translate(${dx}px,${dy}px) scale(.06) rotate(-14deg)`, opacity:.4 }
+    ], { duration:REDUCED ? 10 : 850, easing:'cubic-bezier(.55,.05,.3,1)' }).onfinish = () => { el.remove(); cb && cb(); setTimeout(() => { showT = 1; }, 250); };
   };
 
-  /* ----- rotation au glisser + petit vent au survol ----- */
-  const fbF = $('#toFront'), fbB = $('#toBack');
-  function setSide(side) { fbF.classList.toggle('on', !side); fbB.classList.toggle('on', !!side); }
-  fbF.addEventListener('click', () => { yawT = Math.round(yaw / (2 * Math.PI)) * 2 * Math.PI; idleT = 0; });
-  fbB.addEventListener('click', () => { yawT = Math.round((yaw - Math.PI) / (2 * Math.PI)) * 2 * Math.PI + Math.PI; idleT = 0; });
-  let px0 = 0, yaw0 = 0, lastX = 0, lastT = 0, vSample = 0;
+  /* ----- glisser pour tourner (suivi lissé + élan, comme une vidéo qu'on fait défiler) ----- */
+  const sens = () => (MOBILE.matches ? 1.25 : 1.05) / innerWidth;   // tours par pixel
   canvas.addEventListener('pointerdown', e => {
-    if (e.button > 0) return;
-    e.preventDefault();                                              // pas de sélection de texte pendant le glisser
-    dragging = true; canvas.classList.add('drag'); document.documentElement.classList.add('dragging');
+    if (e.button > 0 || !s) return; e.preventDefault();
+    dragging = true; goto = null; canvas.classList.add('drag'); document.documentElement.classList.add('dragging');
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    px0 = lastX = e.clientX; yaw0 = yawT = yaw; lastT = performance.now(); vSample = 0; idleT = 0;
+    px0 = lastX = e.clientX; a0 = aT = a; lastT = performance.now(); vS = 0; v = 0; idleT = 0;
   });
-  const worldAt = (cx, cy) => { const v = new THREE.Vector3(cx / innerWidth * 2 - 1, -(cy / innerHeight * 2 - 1), .5).unproject(camera).sub(camera.position).normalize(); const k = -camera.position.z / v.z; return camera.position.clone().add(v.multiplyScalar(k)); };
   addEventListener('pointermove', e => {
-    if (e.target !== canvas && !dragging) return;
-    const now = performance.now();
-    if (dragging) {
-      if (e.pointerType === 'mouse' && !(e.buttons & 1)) { endDrag(); return; }   // bouton relâché hors de la page
-      const sens = (MOBILE.matches ? 2.6 : 3.2) * Math.PI / innerWidth * 1.15;
-      yawT = yaw0 + (e.clientX - px0) * sens;                       // la cible suit le doigt, le vêtement la rattrape avec un peu de retard
-      const dt = Math.max(1, now - lastT); vSample = vSample * .5 + ((e.clientX - lastX) * sens / dt * 1000) * .5; lastX = e.clientX; lastT = now;
-    } else if (e.pointerType === 'mouse' && live && !REDUCED) {
-      const w = worldAt(e.clientX, e.clientY);
-      if (lastPoke) { const dx = w.x - lastPoke.x, dy = w.y - lastPoke.y, sp = Math.min(.08, Math.hypot(dx, dy)); live.poke = { x:w.x, y:w.y, dx:Math.max(-.04, Math.min(.04, dx)), dy:Math.max(-.04, Math.min(.04, dy)), sp, r2:.032 }; }
-      lastPoke = { x:w.x, y:w.y };
-    }
+    if (e.pointerType === 'mouse') { mx = e.clientX / innerWidth - .5; my = e.clientY / innerHeight - .5; }
+    if (!dragging) return;
+    if (e.pointerType === 'mouse' && !(e.buttons & 1)) return endDrag();
+    const now = performance.now(), k = sens();
+    aT = a0 - (e.clientX - px0) * k;                          // glisser vers la droite = le vêtement tourne vers la droite
+    const dt = Math.max(1, now - lastT); vS = vS * .6 + (-(e.clientX - lastX) * k / dt * 1000) * .4; lastX = e.clientX; lastT = now;
   });
   function endDrag() {
     if (!dragging) return; dragging = false; canvas.classList.remove('drag'); document.documentElement.classList.remove('dragging');
-    const v = Math.max(-10, Math.min(10, vSample));
-    yawT = Math.round((yawT + v * .2) / Math.PI) * Math.PI;         // l'élan décide : face ou dos
+    v = Math.max(-1.6, Math.min(1.6, vS)); idleT = 0;
+    // comme CIEL : l'élan choisit où s'arrêter, face ou dos le plus proche, puis ressort amorti
+    const land = a + v * .28, b = META[s.id].back, n = Math.floor(land);
+    goto = [n, n + b, n + 1, n - 1 + b, n + 1 + b].reduce((best, x) => Math.abs(x - land) < Math.abs(best - land) ? x : best);
   }
-  // fin du glisser, où que le bouton soit relâché (sur le texte, hors de la fenêtre, perte de focus…)
   for (const ev of ['pointerup', 'pointercancel']) addEventListener(ev, endDrag);
-  canvas.addEventListener('lostpointercapture', endDrag);
-  addEventListener('blur', endDrag); document.addEventListener('visibilitychange', endDrag);
-  canvas.addEventListener('pointerleave', () => { lastPoke = null; });
-  canvas.addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); yawT += Math.PI; } });
+  canvas.addEventListener('lostpointercapture', endDrag); addEventListener('blur', endDrag);
+  const turnTo = f => { if (!s) return; const base = Math.round(a - f); goto = base + f; v = 0; idleT = 0; };
+  fbF.addEventListener('click', () => turnTo(0));
+  fbB.addEventListener('click', () => turnTo(META[s ? s.id : 'v1'].back));
+  canvas.addEventListener('keydown', e => {
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); turnTo(sideOf() ? 0 : META[s.id].back); }
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); goto = (goto ?? a) + (e.key === 'ArrowUp' ? 1 : -1) / 8; }
+  });
 
-  /* ----- parallaxe légère du décor ----- */
-  let mx = 0, my = 0, smx = 0, smy = 0;
-  addEventListener('pointermove', e => { if (e.pointerType !== 'mouse') return; mx = e.clientX / innerWidth - .5; my = e.clientY / innerHeight - .5; });
-
-  /* ----- boucle ----- */
-  let acc = 0, simTime = 0, visible = true;
-  document.addEventListener('visibilitychange', () => { visible = !document.hidden; clock.getDelta(); });
-  function frame() {
+  /* ----- dessin ----- */
+  function drawImg(im, r, alpha) { if (!im || alpha <= 0) return; ctx.globalAlpha = alpha; ctx.drawImage(im, r.x * dpr, r.y * dpr, r.w * dpr, r.h * dpr); }
+  let last = performance.now();
+  function frame(now) {
     requestAnimationFrame(frame);
-    if (!visible) return;
-    const dt = Math.min(.05, clock.getDelta());
-    smx += (mx - smx) * .05; smy += (my - smy) * .05;
-    bgImg.style.transform = `translate3d(${-smx * 18}px,${-smy * 10}px,0) scale(1.04)`;
-    camera.position.x = smx * .08; camera.position.y = -smy * .05; camera.lookAt(0, 0, 0);
-
-    // rotation : inertie puis ressort vers la face / le dos ; petite respiration au repos
+    const dt = Math.min(.05, (now - last) / 1000); last = now;
+    if (document.hidden) return;
+    if (!REDUCED) { smx += (mx - smx) * .05; smy += (my - smy) * .05; }
+    if (dragging) { const na = a + (aT - a) * (1 - Math.exp(-11 * dt)); a = na; }
+    else if (goto !== null) {                                  // ressort amorti vers la face ou le dos
+      v += ((goto - a) * 26 - v * 8.5) * dt; a += v * dt;
+      if (Math.abs(goto - a) < .0015 && Math.abs(v) < .01) { a = goto; goto = null; v = 0; }
+    }
+    else if (Math.abs(v) > .001) { a += v * dt; v *= Math.exp(-(REDUCED ? 20 : 2.6) * dt); }
     idleT += dt;
-    if (dragging) {                                                  // suivi lissé (sensation de poids, comme une vidéo qu'on fait défiler)
-      const ny = yaw + (yawT - yaw) * (1 - Math.exp(-9 * dt)); yawV = (ny - yaw) / Math.max(dt, 1e-3); yaw = ny;
-    } else {                                                         // élan conservé puis ressort amorti : se pose sans rebondir
-      yawV += (yawT - yaw) * 14 * dt; yawV *= Math.exp(-7.5 * dt); yaw += yawV * dt;
-    }
-    const side = Math.round(yaw / Math.PI) & 1; if (side !== setSide.last) { setSide(side); setSide.last = side; }
-    const breathe = (!dragging && idleT > 2.5 && !REDUCED) ? Math.sin(simTime * .4) * .03 : 0;
+    mix = Math.min(1, mix + dt / .45); show += (showT - show) * (1 - Math.exp(-(showT ? 5 : 14) * dt));
+    if (s) { const sd = sideOf(); if (sd !== lastSide) { lastSide = sd; fbF.classList.toggle('on', !sd); fbB.classList.toggle('on', !!sd); } }
 
-    const all = live ? [live, ...leaving] : leaving;
-    for (const g of all) {
-      const s = g.st;
-      if (g === live) s.yaw = yaw + breathe;
-      if (s.mode === 'drop') { const a = (view.baseY - s.y) * 40 - s.vy * 12.6; s.vy += a * dt; s.y += s.vy * dt; if (Math.abs(view.baseY - s.y) < .002 && Math.abs(s.vy) < .01) { s.y = view.baseY; s.mode = 'idle'; } }
-      else if (s.mode === 'idle') s.y = view.baseY;
-      else if (s.mode === 'slide') { const a = -s.x * 30 - s.vx * 11; s.vx += a * dt; s.x += s.vx * dt; s.y = view.baseY; if (Math.abs(s.x) < .002 && Math.abs(s.vx) < .01) { s.x = 0; s.mode = 'idle'; } }
-      else if (s.mode === 'leave') { s.vx += s.dir * 16 * dt; s.x += s.vx * dt; }
-      else if (s.mode === 'fly') {
-        const f = s.fly; f.t = Math.min(1, f.t + dt / .8); const e = f.t < .5 ? 4 * f.t ** 3 : 1 - (-2 * f.t + 2) ** 3 / 2, u = 1 - e;
-        const cx = (f.x0 + f.x1) / 2, cy = Math.max(f.y0, f.y1) + .45;
-        s.x = u*u*f.x0 + 2*u*e*cx + e*e*f.x1; s.y = u*u*f.y0 + 2*u*e*cy + e*e*f.y1; s.z = f.z0 + (f.z1 - f.z0) * e;
-        s.s = 1 - .88 * e; s.yaw = f.yaw0 + e * Math.PI * .9;
-        if (f.t >= 1) { s.mode = 'gone'; f.cb && f.cb(); setTimeout(() => { if (live === g) { g.dispose(); live = null; spawn(cur, 0); } }, 160); }
-      }
-    }
-    leaving = leaving.filter(g => { if (Math.abs(g.st.x) > halfW() + g.d.W) { g.dispose(); return false; } return true; });
-
-    acc += dt; let n = 0;
-    while (acc >= DT && n < 4) { acc -= DT; n++; simTime += DT;
-      for (const g of all) { if (g.st.mode === 'gone') continue; const pull = g.st.mode === 'fly' ? 4 : g.st.mode === 'idle' ? 1 : 2.2;
-        g.step(simTime, pull, REDUCED ? 0 : (g.st.mode === 'idle' ? .16 : .06), n === 1 ? g.poke : null); }
-    }
-    if (acc > DT * 4) acc = 0;
-    for (const g of all) { g.poke = null; if (g.st.mode !== 'gone') g.sync(); }
-    renderer.render(scene, camera);
+    const r = rect();
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+    // fond : la niche vide (même cadrage que la vidéo, qui contient un zoom de 4 %)
+    const dImg = decor.d;
+    if (dImg) {
+      ctx.fillStyle = '#d8cbbb'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const zx = r.fw * .04 / 2, zy = r.h * .04 / 2;
+      ctx.globalAlpha = 1; ctx.drawImage(dImg, (r.fx - zx) * dpr, (r.y - zy) * dpr, (r.fw + 2 * zx) * dpr, (r.h + 2 * zy) * dpr);
+    } else ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const k = Math.round(((a % 1) + 1) % 1 * N) % N;
+    if (prev && mix < 1) drawImg(frameOf(prev.s, prev.k), r, (1 - mix) * show);
+    drawImg(frameOf(s, k), r, (prev && mix < 1 ? mix : 1) * show);
+    if (mix >= 1) prev = null;
+    ctx.globalAlpha = 1;
   }
-
-  addEventListener('resize', () => { layout(); if (live && live.st.mode === 'idle') live.st.y = view.baseY; });
-  MOBILE.addEventListener('change', layout);
-  // précharge les autres pièces en arrière-plan
-  setTimeout(() => PRODUCTS.forEach(p => { loadImg('img/' + p.id + '-devant.webp').then(img => buildData(p, img)); loadImg('img/' + p.id + '-dos.webp'); }), 1500);
-  layout(); requestAnimationFrame(frame);
-  stage.ready = () => spawn(cur);
+  resize(); addEventListener('resize', resize); requestAnimationFrame(frame);
 }
 
 /* =====================================================================
